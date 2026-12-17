@@ -8,6 +8,14 @@ on:
         required: true
         default: "1.0"
         type: string
+      build_type:
+        description: "APK signing mode"
+        required: true
+        default: signed
+        type: choice
+        options:
+          - signed
+          - unsigned
       release:
         description: "Publish GitHub Release"
         required: true
@@ -21,7 +29,7 @@ permissions:
 
 jobs:
   build:
-    name: Build, Verify & Release Signed APK
+    name: Build & Release ${{ inputs.build_type }} APK
     runs-on: ubuntu-latest
 
     steps:
@@ -41,63 +49,59 @@ jobs:
         run: chmod +x gradlew
 
       - name: Decode and Verify Keystore
+        if: ${{ inputs.build_type == 'signed' }}
         env:
           KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         shell: bash
         run: |
           set -euo pipefail
-
           if [[ -z "${KEYSTORE_BASE64:-}" ]]; then
             echo "::error::Missing ANDROID_KEYSTORE_BASE64 secret"
             exit 1
           fi
-
-          if [[ -z "${KEYSTORE_PASSWORD:-}" || -z "${KEY_ALIAS:-}" ]]; then
-            echo "::error::Missing keystore password or key alias"
+          if [[ -z "${KEYSTORE_PASSWORD:-}" || -z "${KEY_ALIAS:-}" || -z "${KEY_PASSWORD:-}" ]]; then
+            echo "::error::Missing Android keystore password, key alias, or key password secret"
             exit 1
           fi
-
           KEYSTORE_FILE="${RUNNER_TEMP}/waplus-release.jks"
-
           printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_FILE"
-
           if [[ ! -s "$KEYSTORE_FILE" ]]; then
             echo "::error::Decoded keystore is empty"
             exit 1
           fi
-
           FILE_TYPE="$(file -b "$KEYSTORE_FILE")"
-          echo "Decoded keystore type: $FILE_TYPE"
-
           if [[ "$FILE_TYPE" == *"ASCII text"* ]]; then
             echo "::error::Decoded keystore appears to be text, not binary"
             exit 1
           fi
-
           chmod 600 "$KEYSTORE_FILE"
-
           keytool -list \
             -keystore "$KEYSTORE_FILE" \
             -storepass "$KEYSTORE_PASSWORD" \
             -alias "$KEY_ALIAS" > /dev/null
-
           echo "Keystore verified successfully."
 
       - name: Build Signed Release APK
+        if: ${{ inputs.build_type == 'signed' }}
         env:
           ANDROID_KEYSTORE_PATH: ${{ runner.temp }}/waplus-release.jks
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-        run: |
-          ./gradlew --no-daemon --no-configuration-cache assembleRelease
+        run: ./gradlew --no-daemon --no-configuration-cache assembleRelease
+
+      - name: Build Unsigned Release APK
+        if: ${{ inputs.build_type == 'unsigned' }}
+        run: ./gradlew --no-daemon --no-configuration-cache assembleRelease
 
       - name: Locate and Stage Release APK
         id: stage
         env:
           VERSION_NAME: ${{ inputs.version_name }}
+          BUILD_TYPE: ${{ inputs.build_type }}
         shell: bash
         run: |
           set -euo pipefail
@@ -111,37 +115,36 @@ jobs:
           fi
 
           mkdir -p release-assets
+          APK_SUFFIX=""
+          if [[ "$BUILD_TYPE" == "unsigned" ]]; then
+            APK_SUFFIX="-unsigned"
+          fi
 
-          STAGED_APK="release-assets/WAPlusXposed-v${VERSION_NAME}-release.apk"
+          STAGED_APK="release-assets/WAPlusXposed-v${VERSION_NAME}-release${APK_SUFFIX}.apk"
           cp "${APKS[0]}" "$STAGED_APK"
 
           echo "apk_path=$STAGED_APK" >> "$GITHUB_OUTPUT"
           echo "Staged APK: $STAGED_APK"
 
       - name: Verify APK Signature
+        if: ${{ inputs.build_type == 'signed' }}
         env:
           APK_PATH: ${{ steps.stage.outputs.apk_path }}
         shell: bash
         run: |
           set -euo pipefail
-
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
-
           if [[ -z "$SDK_ROOT" ]]; then
             echo "::error::Android SDK path not found"
             exit 1
           fi
-
           APKSIGNER="$(find "$SDK_ROOT/build-tools" \
             -type f -name apksigner | sort -V | tail -n 1)"
-
           if [[ -z "$APKSIGNER" ]]; then
             echo "::error::apksigner not found"
             exit 1
           fi
-
           "$APKSIGNER" verify --verbose "$APK_PATH"
-
           echo "APK signature verification passed."
           echo "Signing certificate details:"
           "$APKSIGNER" verify --print-certs "$APK_PATH"
@@ -162,6 +165,7 @@ jobs:
       - name: Generate Release Notes
         env:
           VERSION_NAME: ${{ inputs.version_name }}
+          BUILD_TYPE: ${{ inputs.build_type }}
           SHA256: ${{ steps.checksum.outputs.sha256 }}
         shell: bash
         run: |
@@ -194,7 +198,7 @@ jobs:
             echo
             echo "**SHA-256:** \`${SHA256}\`"
             echo
-            echo "**Build:** GitHub Actions"
+            echo "**Build:** GitHub Actions (${BUILD_TYPE} APK)"
             echo
             echo "[View Workflow Run](https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID})"
             echo
@@ -209,7 +213,7 @@ jobs:
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: WAPlusXposed-v${{ inputs.version_name }}-release
+          name: WAPlusXposed-v${{ inputs.version_name }}-release-${{ inputs.build_type }}
           path: ${{ steps.stage.outputs.apk_path }}
           if-no-files-found: error
           retention-days: 90

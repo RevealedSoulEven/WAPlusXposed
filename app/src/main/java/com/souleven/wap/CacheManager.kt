@@ -19,48 +19,62 @@ object CacheManager {
     fun scan(lpparam: LoadPackageParam, waVersion: Long): Cache {
         val apkPath = lpparam.appInfo.sourceDir
         val loader = lpparam.classLoader
-        val classes = mutableListOf<CachedClass>()
-
         DexKitBridge.create(apkPath).use { bridge ->
-            val enumClass = bridge.findClass {
+            val enumCandidates = bridge.findClass {
                 matcher {
                     modifiers = 0x4000
                     usingStrings("APP_THEMES", "APP_ICONS", "STICKERS")
                 }
-            }.single()
+            }
+
+            val enumMatches = enumCandidates.mapNotNull { candidate ->
+                val candidateName = candidate.name
+                val methods = bridge.findMethod {
+                    matcher {
+                        returnType = "boolean"
+                        paramTypes(candidateName)
+
+                        addUsingField(
+                            FieldMatcher()
+                                .name("retainedUntilAppRestart")
+                                .type("boolean"),
+                            UsingType.Read
+                        )
+                    }
+                }
+
+                val exactMatches = methods.mapNotNull exactMatch@{ methodData ->
+                    val clazz = methodData.declaredClass?.getInstance(loader)
+                            ?: return@exactMatch null
+                    val methodName = methodData.name
+
+                    val reflected = clazz.declaredMethods.firstOrNull { method ->
+                        method.name == methodName &&
+                                method.returnType == Boolean::class.javaPrimitiveType &&
+                                method.parameterTypes.size == 1 &&
+                                method.parameterTypes[0].name == candidateName
+                    } ?: return@exactMatch null
+
+                    XposedBridge.log("WAP: Exact match ${clazz.name}.${reflected.name}")
+                    CachedClass(clazz.name, listOf(reflected.name))
+                }
+
+                if (exactMatches.isEmpty()) null else candidate to exactMatches
+            }
+
+            if (enumMatches.size != 1) {
+                val candidateNames = enumCandidates.joinToString { it.name }
+                XposedBridge.log(
+                    "WAP: expected 1 enum with an exact target method; " +
+                            "found ${enumMatches.size} among ${enumCandidates.size} string matches: $candidateNames"
+                )
+                throw IllegalStateException("Ambiguous enum matcher")
+            }
+
+            val (enumClass, classes) = enumMatches.single()
 
             val enumName = enumClass.name
             XposedBridge.log("WAP: Enum = $enumName")
-
-            val candidates = bridge.findMethod {
-                matcher {
-                    returnType = "boolean"
-                    paramTypes(enumName)
-
-                    addUsingField(
-                        FieldMatcher()
-                            .name("retainedUntilAppRestart")
-                            .type("boolean"),
-                        UsingType.Read
-                    )
-                }
-            }
-
-            candidates.forEach { methodData ->
-                val clazz = methodData.declaredClass?.getInstance(loader)
-                val methodName = methodData.name
-
-                val reflected = clazz?.declaredMethods?.firstOrNull { method ->
-                    method.name == methodName &&
-                            method.returnType == Boolean::class.javaPrimitiveType &&
-                            method.parameterTypes.size == 1 &&
-                            method.parameterTypes[0].name == enumName
-                } ?: return@forEach
-
-                XposedBridge.log("WAP: Exact match ${clazz.name}.${reflected.name}")
-
-                classes += CachedClass(clazz.name, listOf(reflected.name))
-            }
 
             return Cache(
                 waVersion = waVersion,
