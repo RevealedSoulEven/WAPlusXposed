@@ -25,7 +25,11 @@ object CacheManager {
             val enumClass = bridge.findClass {
                 matcher {
                     modifiers = 0x4000
-                    usingStrings("APP_THEMES", "APP_ICONS", "STICKERS")
+                    usingStrings("APP_THEMES", "APP_ICONS", "STICKERS", "PINNED_CHATS", "ORIGINAL_QUALITY_MEDIA")
+                    addField {
+                        name = "retainedUntilAppRestart"
+                        type = "boolean"
+                    }
                 }
             }.single()
 
